@@ -202,6 +202,10 @@ class RecordingManager: @unchecked Sendable {
 
     private var sessionStarted = false
     private var sessionStartTime: CMTime?
+    private var cameraGateArmed = false
+    private var cameraGateFrameThreshold = 0
+    private var cameraGateStart: Date?
+    private var cameraGateDeadline: Date?
     private var micClockOffset: CMTime?
     private var minimumMicSkew: CMTime?
     private var micSkewSampleCount = 0
@@ -225,6 +229,10 @@ class RecordingManager: @unchecked Sendable {
     private var cameraDropsByReason: [String: Int] = [:]
     private var cameraPTSSkewSum: Double = 0
     private var cameraPTSSkewMax: Double = 0
+    private var cameraWarmupSkewSum: Double = 0
+    private var cameraWarmupSkewMax: Double = 0
+    private var cameraWarmupFrameCount = 0
+    private var firstCameraArrivalAfterStartLogged = false
     private var lastVerifiedMicrophoneSignalAt: Date?
     private var hasWrittenAudioSamples = false
     private var pauseOffset: CMTime = .zero
@@ -646,6 +654,15 @@ class RecordingManager: @unchecked Sendable {
                 captureRegionOutlineController.hide()
             }
 
+            // Wait for the camera to actually deliver a frame before the screen
+            // session clock starts. If the popover was closed the camera session
+            // was torn down, and a cold restart delivers nothing for the first
+            // second or two — which is why the bubble "hides and reappears" at
+            // record start and then rides behind for the whole take. Warming it
+            // up first means the first composited frame already has a fresh
+            // bubble instead of a stale one.
+            await awaitFirstCameraFrame(timeout: 1.5)
+
             // Start screen capture
             try await screenCapturer.startCapture(target: target, captureSystemAudio: false)
 
@@ -762,6 +779,12 @@ class RecordingManager: @unchecked Sendable {
                     avSyncLog(String(format: "stop: camera PTS skew (arrival - PTS) avg %.3fs, max %.3fs",
                                           self.cameraPTSSkewSum / Double(self.cameraFramesDelivered),
                                           self.cameraPTSSkewMax))
+                }
+                if self.cameraWarmupFrameCount > 0 {
+                    avSyncLog(String(format: "stop: camera PTS skew in first 3s: avg %.3fs, max %.3fs over %d frames",
+                                          self.cameraWarmupSkewSum / Double(self.cameraWarmupFrameCount),
+                                          self.cameraWarmupSkewMax,
+                                          self.cameraWarmupFrameCount))
                 }
 
                 self.videoInput?.markAsFinished()
@@ -890,6 +913,23 @@ class RecordingManager: @unchecked Sendable {
             if self.state == .paused { return }
 
             if !self.sessionStarted {
+                // Arm the camera gate on the first screen frame: capture the
+                // camera frame counter now, then require a *newer* frame before
+                // the writer session begins. Starting the screen stream can
+                // stall an already-running camera for a couple of seconds;
+                // compositing screen frames during that window would pair live
+                // screen content with a frozen bubble. Dropping those frames
+                // means the recording begins cleanly, in sync, with a live
+                // bubble — at the cost of trimming the stalled opening.
+                if !self.cameraGateArmed {
+                    self.cameraGateArmed = true
+                    self.cameraGateFrameThreshold = self.compositor.cameraFrameCounter
+                    self.cameraGateStart = Date()
+                    self.cameraGateDeadline = Date().addingTimeInterval(4.0)
+                }
+
+                guard self.cameraReadyForSession else { return }
+
                 self.pendingScreenSamples.append(sampleBuffer)
                 self.tryStartSessionIfReady(writer: writer)
                 return
@@ -956,10 +996,28 @@ class RecordingManager: @unchecked Sendable {
         appendAudioSample(sampleBuffer, writer: writer, input: input)
     }
 
+    /// True once the camera has delivered a frame after the gate was armed (the
+    /// screen stream started), or once the gate deadline passes so a camera that
+    /// never resumes can't block the recording forever.
+    private var cameraReadyForSession: Bool {
+        guard cameraGateArmed else { return true }
+        if compositor.cameraFrameCounter > cameraGateFrameThreshold { return true }
+        if let deadline = cameraGateDeadline, Date() >= deadline { return true }
+        return false
+    }
+
     private func tryStartSessionIfReady(writer: AVAssetWriter) {
         guard !sessionStarted else { return }
         guard let firstScreen = pendingScreenSamples.first else {
             return
+        }
+
+        if let gateStart = cameraGateStart {
+            let held = Date().timeIntervalSince(gateStart)
+            let resumed = compositor.cameraFrameCounter > cameraGateFrameThreshold
+            avSyncLog(String(format: "camera gate: held session start %.3fs after screen capture start (%@)",
+                                  held,
+                                  resumed ? "camera resumed" : "deadline reached, starting without a fresh frame"))
         }
 
         let screenPTS = CMSampleBufferGetPresentationTimeStamp(firstScreen)
@@ -1040,6 +1098,17 @@ class RecordingManager: @unchecked Sendable {
         // the rest of the track earlier, so fill any hole with silence to keep
         // the timeline honest.
         let pts = CMSampleBufferGetPresentationTimeStamp(adjusted)
+
+        // Drop audio captured entirely before the session start. When the
+        // camera gate holds the session start to wait for the camera to resume,
+        // mic audio keeps flowing and buffers; writing that pre-roll would make
+        // the audio track lead the video by the full hold duration. Trimming it
+        // keeps audio and video starting together.
+        if let sessionStartTime,
+           CMTimeCompare(CMTimeAdd(pts, CMSampleBufferGetDuration(adjusted)), sessionStartTime) <= 0 {
+            return
+        }
+
         if let nextExpectedAudioPTS {
             let gap = CMTimeSubtract(pts, nextExpectedAudioPTS)
             if gap.seconds > 0.01, gap.seconds < 30 {
@@ -1081,7 +1150,12 @@ class RecordingManager: @unchecked Sendable {
                 return
             }
 
-            micSecondsAppended += CMSampleBufferGetDuration(sample).seconds
+            // Guard against buffers that report an invalid/NaN duration so a
+            // single bad sample can't poison the appended-seconds accounting.
+            let appendedDuration = CMSampleBufferGetDuration(sample).seconds
+            if appendedDuration.isFinite {
+                micSecondsAppended += appendedDuration
+            }
 
             if !hasWrittenAudioSamples {
                 hasWrittenAudioSamples = true
@@ -1219,6 +1293,10 @@ class RecordingManager: @unchecked Sendable {
     private func resetWriterState() {
         sessionStarted = false
         sessionStartTime = nil
+        cameraGateArmed = false
+        cameraGateFrameThreshold = 0
+        cameraGateStart = nil
+        cameraGateDeadline = nil
         micClockOffset = nil
         minimumMicSkew = nil
         micSkewSampleCount = 0
@@ -1240,6 +1318,10 @@ class RecordingManager: @unchecked Sendable {
         cameraDropsByReason = [:]
         cameraPTSSkewSum = 0
         cameraPTSSkewMax = 0
+        cameraWarmupSkewSum = 0
+        cameraWarmupSkewMax = 0
+        cameraWarmupFrameCount = 0
+        firstCameraArrivalAfterStartLogged = false
         hasWrittenAudioSamples = false
         pauseOffset = .zero
         lastPauseStart = nil
@@ -1268,6 +1350,22 @@ class RecordingManager: @unchecked Sendable {
                 self.lastCameraArrival = arrival
                 self.cameraPTSSkewSum += ptsSkew
                 self.cameraPTSSkewMax = max(self.cameraPTSSkewMax, ptsSkew)
+
+                // Split the skew into a warm-up window (first 3s after the
+                // session clock starts) versus steady state, so the log tells
+                // us whether a lagging bubble is a cold-start artifact or a
+                // camera that runs chronically behind the sensor.
+                if !self.firstCameraArrivalAfterStartLogged, let start = self.sessionStartTime {
+                    self.firstCameraArrivalAfterStartLogged = true
+                    avSyncLog(String(format: "first camera frame after session start: %+.3fs",
+                                          CMTimeSubtract(arrival, start).seconds))
+                }
+                let withinWarmup = self.sessionStartTime.map { CMTimeSubtract(arrival, $0).seconds <= 3.0 } ?? true
+                if withinWarmup {
+                    self.cameraWarmupSkewSum += ptsSkew
+                    self.cameraWarmupSkewMax = max(self.cameraWarmupSkewMax, ptsSkew)
+                    self.cameraWarmupFrameCount += 1
+                }
             }
         }
         cameraCapturer.onCameraFrameDropped = { [weak self] reason in
@@ -1811,6 +1909,26 @@ class RecordingManager: @unchecked Sendable {
         // Start synchronously so the session is fully running before the
         // preview or recorder relies on the newly selected device.
         cameraCapturer.startCapture(waitUntilRunning: true)
+    }
+
+    /// Waits (up to `timeout`) for the camera pipeline to deliver its first
+    /// frame into the compositor before recording begins. Returns immediately
+    /// when the camera is already warm from the live preview.
+    private func awaitFirstCameraFrame(timeout: TimeInterval) async {
+        if compositor.latestCameraBuffer != nil {
+            return
+        }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        while compositor.latestCameraBuffer == nil, Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+
+        if compositor.latestCameraBuffer == nil {
+            avSyncLog(String(format: "warmup: no camera frame within %.1fs of recording start (bubble will start cold)", timeout))
+        } else {
+            avSyncLog("warmup: camera delivering frames before recording start")
+        }
     }
 
     private func validateSavedRecordingAudio(at url: URL) async {
