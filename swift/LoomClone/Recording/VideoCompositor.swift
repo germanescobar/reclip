@@ -15,6 +15,7 @@ class VideoCompositor: @unchecked Sendable {
     private let lock = NSLock()
     private var _latestCameraBuffer: CVPixelBuffer?
     private var _latestCameraPTS: CMTime?
+    private var _cameraFrameCounter = 0
     private var _overlayNormalizedCenter = CGPoint(x: 0.85, y: 0.2)
     private let overlaySize: CGFloat = 200
 
@@ -25,6 +26,13 @@ class VideoCompositor: @unchecked Sendable {
 
     var latestCameraPTS: CMTime? {
         lock.withLock { _latestCameraPTS }
+    }
+
+    /// Monotonic count of camera frames rendered into the compositor. Used to
+    /// detect when the camera resumes delivery after a stall (never reset, so a
+    /// gate threshold captured at one point stays valid).
+    var cameraFrameCounter: Int {
+        lock.withLock { _cameraFrameCounter }
     }
 
     var overlayNormalizedCenter: CGPoint {
@@ -75,6 +83,7 @@ class VideoCompositor: @unchecked Sendable {
         lock.withLock {
             _latestCameraBuffer = copy
             _latestCameraPTS = pts
+            _cameraFrameCounter += 1
         }
     }
 
