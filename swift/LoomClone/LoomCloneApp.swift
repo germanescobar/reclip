@@ -130,11 +130,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.animates = true
 
         let hostingController = NSHostingController(
-            rootView: ContentView(manager: manager, authManager: authManager) { [weak self] url in
-                guard let self else { return }
-                self.closePopover()
-                self.postRecordingWindowController.show(fileURL: url, manager: self.manager)
-            }
+            rootView: ContentView(
+                manager: manager,
+                authManager: authManager,
+                onUploadExternalVideo: { [weak self] url in
+                    guard let self else { return }
+                    self.closePopover()
+                    self.postRecordingWindowController.show(fileURL: url, manager: self.manager)
+                },
+                onRetryAfterError: { [weak self] in
+                    self?.retryAfterError()
+                }
+            )
         )
         // The popover tracks the SwiftUI content's ideal size, so it grows and
         // shrinks as the recorder moves between states.
@@ -164,6 +171,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         captureSourceRefreshTask = Task { [manager] in
             await manager.prepare()
         }
+    }
+
+    /* An error may have come from a failed source query, which leaves the display
+       and window lists empty. Resetting alone would send the user straight back
+       to the same error, so the sources are reloaded as well. */
+    private func retryAfterError() {
+        manager.reset()
+        refreshCaptureSources()
+        refreshCameraPreview()
     }
 
     /* Sizes the popover before it appears so it never opens at a stale size and then jumps. */

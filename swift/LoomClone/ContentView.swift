@@ -6,6 +6,9 @@ struct ContentView: View {
     @Bindable var manager: RecordingManager
     var authManager: AuthManager
     var onUploadExternalVideo: ((URL) -> Void)?
+    /* Clears the error and reloads capture sources. Owned by the app delegate
+       so the reload goes through the same tracked refresh as opening the popover. */
+    var onRetryAfterError: (() -> Void)?
     @State private var showingSettings = false
 
     var body: some View {
@@ -163,7 +166,7 @@ struct ContentView: View {
                     PopoverStatusNote(systemImage: "exclamationmark.triangle.fill", tint: .orange, message: message)
 
                     Button("Try Again") {
-                        manager.reset()
+                        onRetryAfterError?()
                     }
                     .buttonStyle(.link)
                 }

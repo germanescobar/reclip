@@ -56,6 +56,26 @@ final class CaptureSourceRefreshTests: XCTestCase {
         XCTAssertEqual(manager.state, .idle)
     }
 
+    func testRetryAfterAFailedRefreshQueriesSourcesAgainAndClearsTheError() async {
+        let provider = DelayedFailingSourceProvider()
+        let manager = makeManager(provider: provider)
+
+        let failedRefresh = Task { await manager.loadDisplays() }
+        await provider.waitUntilQueryStarted()
+        provider.failPendingQuery()
+        await failedRefresh.value
+        XCTAssertNotEqual(manager.state, .idle)
+
+        manager.reset()
+        let retry = Task { await manager.loadDisplays() }
+        await provider.waitUntilQueryStarted()
+        provider.completePendingQuery()
+        await retry.value
+
+        XCTAssertEqual(provider.queryCount, 2)
+        XCTAssertEqual(manager.state, .idle)
+    }
+
     private func makeManager(provider: DelayedFailingSourceProvider) -> RecordingManager {
         let manager = RecordingManager(sourceProvider: provider)
         manager.screenPermissionGranted = true
@@ -65,11 +85,13 @@ final class CaptureSourceRefreshTests: XCTestCase {
 
 private struct SourceQueryError: Error {}
 
-/* Suspends every query until the test releases it, then fails it. */
+/* Suspends every query until the test releases it, then fails it or returns no sources. */
 @MainActor
 private final class DelayedFailingSourceProvider: CaptureSourceProviding {
     private var pendingQuery: CheckedContinuation<Void, Never>?
     private var startWaiter: CheckedContinuation<Void, Never>?
+    private var pendingQueryShouldFail = true
+    private(set) var queryCount = 0
 
     func getAvailableDisplays() async throws -> [SCDisplay] {
         try await failAfterRelease()
@@ -85,16 +107,27 @@ private final class DelayedFailingSourceProvider: CaptureSourceProviding {
     }
 
     func failPendingQuery() {
+        releasePendingQuery(failing: true)
+    }
+
+    func completePendingQuery() {
+        releasePendingQuery(failing: false)
+    }
+
+    private func releasePendingQuery(failing: Bool) {
+        pendingQueryShouldFail = failing
         pendingQuery?.resume()
         pendingQuery = nil
     }
 
     private func failAfterRelease<Source>() async throws -> [Source] {
+        queryCount += 1
         await withCheckedContinuation { continuation in
             pendingQuery = continuation
             startWaiter?.resume()
             startWaiter = nil
         }
-        throw SourceQueryError()
+        guard !pendingQueryShouldFail else { throw SourceQueryError() }
+        return []
     }
 }
