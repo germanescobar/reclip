@@ -32,9 +32,13 @@ open LoomClone.xcodeproj
 
 Open the menu bar popover, click the "More" (⋯) menu, choose "Settings…" and configure:
 - Access Key ID
-- Secret Access Key  
+- Secret Access Key
+- Session Token (for temporary credentials)
 - Region
 - Bucket name
+- Public Base URL (optional, Settings only). Leave blank for direct S3 playback or enter your CDN base URL without `/recordings`.
+
+For guided setup, click **Ask your agent** in the onboarding S3 step or Settings → AWS. When **Prompt copied** appears, paste the prompt into your AI assistant. The button only copies fixed instructions locally. It includes no form values or credentials and makes no AWS changes. Enter credentials only in Reclip and never share them in chat. Review playback access and costs before enabling public links.
 
 Or set environment variables:
 ```bash
