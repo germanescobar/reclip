@@ -5,14 +5,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let manager = RecordingManager()
     let authManager = AuthManager()
 
-    private enum PopoverLayout {
-        static let recorderSize = NSSize(width: 380, height: 680)
-        static let signInSize = NSSize(width: 380, height: 460)
-        static let screenMargin: CGFloat = 24
-    }
-
     private var statusItem: NSStatusItem!
+    private var statusItemAppearance: StatusItemAppearance?
     private let popover = NSPopover()
+    private var popoverHostingController: NSHostingController<ContentView>?
+    private var captureSourceRefreshTask: Task<Void, Never>?
     private let recordingHUDWindowController = RecordingHUDWindowController()
     private let postRecordingWindowController = PostRecordingWindowController()
     private var onboardingWindowController: OnboardingWindowController?
@@ -20,9 +17,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
-        manager.onRecordingChanged = { [weak self] isRecording in
+        manager.onRecordingChanged = { [weak self] _ in
             DispatchQueue.main.async {
-                self?.updateStatusItemAppearance(isRecording: isRecording)
+                self?.updateStatusItemAppearance()
                 self?.updateRecordingHUD()
             }
         }
@@ -31,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 guard let self else { return }
                 switch state {
                 case .preparing:
+                    self.captureSourceRefreshTask?.cancel()
                     self.closePopover()
                 case .saved(let url):
                     self.postRecordingWindowController.show(fileURL: url, manager: self.manager)
@@ -41,14 +39,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         manager.onRecordingMetricsChanged = { [weak self] in
             DispatchQueue.main.async {
-                self?.updateStatusItemAppearance(isRecording: self?.manager.isRecording == true)
+                self?.updateStatusItemAppearance()
                 self?.updateRecordingHUD()
             }
         }
 
         configureStatusItem()
         configurePopover()
-        updateStatusItemAppearance(isRecording: manager.isRecording)
+        updateStatusItemAppearance()
         manager.onDisplaysLoaded = { [weak self] in
             DispatchQueue.main.async {
                 self?.refreshCameraPreview()
@@ -121,7 +119,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let button = statusItem.button {
             button.target = self
             button.action = #selector(togglePopover(_:))
-            button.imagePosition = .imageLeading
+            button.imagePosition = .imageOnly
+            button.setAccessibilityTitle("Reclip")
         }
     }
 
@@ -129,40 +128,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.delegate = self
         popover.behavior = .transient
         popover.animates = true
-        popover.contentSize = PopoverLayout.signInSize
-        popover.contentViewController = NSHostingController(
+
+        let hostingController = NSHostingController(
             rootView: ContentView(manager: manager, authManager: authManager) { [weak self] url in
                 guard let self else { return }
                 self.closePopover()
                 self.postRecordingWindowController.show(fileURL: url, manager: self.manager)
             }
         )
+        // The popover tracks the SwiftUI content's ideal size, so it grows and
+        // shrinks as the recorder moves between states.
+        hostingController.sizingOptions = [.preferredContentSize]
+        popover.contentViewController = hostingController
+        popoverHostingController = hostingController
     }
 
     private func showPopover(_ sender: AnyObject?) {
         guard let button = statusItem.button else { return }
 
         NSApp.activate(ignoringOtherApps: true)
-        updatePopoverSize(relativeTo: button)
+        sizePopoverToContent()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         manager.setCaptureSelectionVisible(true)
         refreshCameraPreview()
+        refreshCaptureSources()
     }
 
-    private func updatePopoverSize(relativeTo button: NSStatusBarButton) {
-        let preferredSize = authManager.isSignedIn ? PopoverLayout.recorderSize : PopoverLayout.signInSize
-
-        guard let visibleFrame = button.window?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame else {
-            popover.contentSize = preferredSize
-            return
+    /* Reloads permissions, displays, windows and devices every time the popover
+       opens, so the source menus are current without manual "load" buttons.
+       Only one refresh runs at a time and it is cancelled when the popover
+       closes or a recording starts. */
+    private func refreshCaptureSources() {
+        captureSourceRefreshTask?.cancel()
+        guard authManager.isSignedIn, !manager.isCaptureSessionActive else { return }
+        captureSourceRefreshTask = Task { [manager] in
+            await manager.prepare()
         }
+    }
 
-        let availableWidth = visibleFrame.width - (PopoverLayout.screenMargin * 2)
-        let availableHeight = visibleFrame.height - (PopoverLayout.screenMargin * 2)
-        popover.contentSize = NSSize(
-            width: max(1, min(preferredSize.width, availableWidth)),
-            height: max(1, min(preferredSize.height, availableHeight))
-        )
+    /* Sizes the popover before it appears so it never opens at a stale size and then jumps. */
+    private func sizePopoverToContent() {
+        guard let popoverHostingController else { return }
+        let unboundedHeight = NSSize(width: PopoverMetrics.width, height: .greatestFiniteMagnitude)
+        popover.contentSize = popoverHostingController.sizeThatFits(in: unboundedHeight)
     }
 
     private func closePopover() {
@@ -170,33 +178,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.performClose(nil)
     }
 
-    private func updateStatusItemAppearance(isRecording: Bool) {
-        let isPaused = manager.isPaused
-        let imageName: String
-        if isPaused {
-            imageName = "pause.circle.fill"
-        } else if isRecording {
-            imageName = "record.circle.fill"
-        } else {
-            imageName = "record.circle"
-        }
-        guard let button = statusItem.button else { return }
+    private func updateStatusItemAppearance() {
+        let appearance = StatusItemAppearance(state: manager.state)
+        // Metrics callbacks fire many times per second while recording; only
+        // touch the button when the visible state actually changes.
+        guard appearance != statusItemAppearance, let button = statusItem.button else { return }
 
-        button.image = NSImage(
-            systemSymbolName: imageName,
-            accessibilityDescription: "Reclip"
-        )
-
-        if isPaused {
-            button.title = ""
-            button.toolTip = "Recording paused"
-        } else if isRecording {
-            button.title = ""
-            button.toolTip = "Recording in progress"
-        } else {
-            button.title = ""
-            button.toolTip = "Reclip"
-        }
+        statusItemAppearance = appearance
+        button.image = appearance.image
+        button.toolTip = appearance.toolTip
+        button.setAccessibilityValue(appearance.toolTip)
     }
 
     private func refreshCameraPreview() {
@@ -259,7 +250,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return String(format: "%02d:%02d", mins, secs)
     }
 
-
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
             authManager.handleCallback(url: url)
@@ -273,12 +263,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
+        captureSourceRefreshTask?.cancel()
         manager.setCaptureSelectionVisible(false)
         manager.hideCameraPreview()
     }
 
+    /* The popover is transient, so any click outside it asks to close it. Clicks
+       on the camera bubble are the user repositioning it during setup; closing
+       then would also hide the bubble mid-drag. */
     func popoverShouldClose(_ popover: NSPopover) -> Bool {
-        !manager.isAreaSelectionActive
+        !manager.isAreaSelectionActive && !manager.isPointerOverCameraPreview
+    }
+}
+
+/* How the menu bar icon looks for each recorder state. */
+private enum StatusItemAppearance: Equatable {
+    case idle
+    case recording
+    case paused
+
+    init(state: RecordingState) {
+        switch state {
+        case .recording: self = .recording
+        case .paused: self = .paused
+        default: self = .idle
+        }
+    }
+
+    var toolTip: String {
+        switch self {
+        case .idle: return "Reclip"
+        case .recording: return "Recording in progress"
+        case .paused: return "Recording paused"
+        }
+    }
+
+    /* Idle uses a template image that adapts to the menu bar; active states
+       are tinted so an ongoing recording is noticeable at a glance. The
+       palette is glyph first, then the filled circle behind it. */
+    var image: NSImage? {
+        let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: toolTip)
+        guard let tint else {
+            symbol?.isTemplate = true
+            return symbol
+        }
+
+        let tinted = symbol?.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [.white, tint]))
+        tinted?.isTemplate = false
+        return tinted
+    }
+
+    private var symbolName: String {
+        switch self {
+        case .idle: return "record.circle"
+        case .recording: return "record.circle.fill"
+        case .paused: return "pause.circle.fill"
+        }
+    }
+
+    private var tint: NSColor? {
+        switch self {
+        case .idle: return nil
+        case .recording: return .systemRed
+        case .paused: return .systemOrange
+        }
     }
 }
 

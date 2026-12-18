@@ -25,6 +25,11 @@ let package = Package(
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
             ]
-        )
+        ),
+        .testTarget(
+            name: "LoomCloneTests",
+            dependencies: ["LoomClone"],
+            path: "Tests/LoomCloneTests"
+        ),
     ]
 )

@@ -5,9 +5,24 @@ import SwiftUI
 final class FloatingCameraWindowController: NSObject, NSWindowDelegate {
     static let previewSize: CGFloat = 160
 
+    /* Transparent margin around the bubble so its drop shadow has room to fade
+       out inside the panel instead of being cut off at the panel edge. */
+    static let shadowMargin: CGFloat = 18
+
+    private static var panelSize: CGFloat {
+        previewSize + shadowMargin * 2
+    }
+
     var onNormalizedCenterChanged: ((CGPoint) -> Void)?
     var isVisible: Bool {
         panel?.isVisible ?? false
+    }
+
+    /* True while the mouse is over the visible bubble (not its shadow margin). */
+    var containsPointer: Bool {
+        guard let panel, panel.isVisible else { return false }
+        let bubbleFrame = panel.frame.insetBy(dx: Self.shadowMargin, dy: Self.shadowMargin)
+        return bubbleFrame.contains(NSEvent.mouseLocation)
     }
 
     private var panel: NSPanel?
@@ -48,7 +63,7 @@ final class FloatingCameraWindowController: NSObject, NSWindowDelegate {
         }
 
         let panel = NSPanel(
-            contentRect: CGRect(x: 0, y: 0, width: Self.previewSize, height: Self.previewSize),
+            contentRect: CGRect(x: 0, y: 0, width: Self.panelSize, height: Self.panelSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -58,7 +73,9 @@ final class FloatingCameraWindowController: NSObject, NSWindowDelegate {
         panel.isFloatingPanel = true
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        // The system window shadow traces a transparent, non-rectangular window
+        // with a coarse dark outline, so the bubble draws its own shadow instead.
+        panel.hasShadow = false
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.ignoresMouseEvents = false
@@ -73,32 +90,22 @@ final class FloatingCameraWindowController: NSObject, NSWindowDelegate {
     }
 
     private func panelFrame(for normalizedCenter: CGPoint) -> CGRect {
-        let width = Self.previewSize
-        let height = Self.previewSize
-        let minX = displayFrame.minX
-        let maxX = displayFrame.maxX - width
-        let minY = displayFrame.minY
-        let maxY = displayFrame.maxY - height
-
+        let size = Self.panelSize
         let origin = CGPoint(
-            x: min(max(displayFrame.minX + normalizedCenter.x * displayFrame.width - width / 2, minX), maxX),
-            y: min(max(displayFrame.minY + normalizedCenter.y * displayFrame.height - height / 2, minY), maxY)
+            x: displayFrame.minX + normalizedCenter.x * displayFrame.width - size / 2,
+            y: displayFrame.minY + normalizedCenter.y * displayFrame.height - size / 2
         )
 
-        return CGRect(origin: origin, size: CGSize(width: width, height: height))
+        return clamp(frame: CGRect(origin: origin, size: CGSize(width: size, height: size)))
     }
 
+    /* Keeps the bubble on the display. The panel's transparent shadow margin is
+       allowed to hang off the edge so the bubble itself can still reach it. */
     private func clamp(frame: CGRect) -> CGRect {
-        let width = frame.width
-        let height = frame.height
-        let minX = displayFrame.minX
-        let maxX = displayFrame.maxX - width
-        let minY = displayFrame.minY
-        let maxY = displayFrame.maxY - height
-
+        let bounds = displayFrame.insetBy(dx: -Self.shadowMargin, dy: -Self.shadowMargin)
         let origin = CGPoint(
-            x: min(max(frame.origin.x, minX), maxX),
-            y: min(max(frame.origin.y, minY), maxY)
+            x: min(max(frame.origin.x, bounds.minX), bounds.maxX - frame.width),
+            y: min(max(frame.origin.y, bounds.minY), bounds.maxY - frame.height)
         )
 
         return CGRect(origin: origin, size: frame.size)
@@ -124,9 +131,15 @@ private struct FloatingCameraPreview: View {
             .clipShape(Circle())
             .overlay {
                 Circle()
-                    .stroke(.white.opacity(0.9), lineWidth: 3)
+                    .strokeBorder(.white.opacity(0.9), lineWidth: 3)
             }
-            .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
-            .background(Color.clear)
+            .background {
+                // The shadow is cast by a plain disc behind the video, which is
+                // more reliable than shadowing the masked camera layer itself.
+                Circle()
+                    .fill(.black)
+                    .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
+            }
+            .padding(FloatingCameraWindowController.shadowMargin)
     }
 }
