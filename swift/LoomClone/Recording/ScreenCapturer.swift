@@ -47,7 +47,14 @@ private extension NSScreen {
     }
 }
 
-class ScreenCapturer: NSObject, @unchecked Sendable {
+/* Queries what can be captured. A seam so the manager's source loading can be
+   exercised without ScreenCaptureKit. */
+protocol CaptureSourceProviding {
+    func getAvailableDisplays() async throws -> [SCDisplay]
+    func getAvailableWindows() async throws -> [SCWindow]
+}
+
+class ScreenCapturer: NSObject, CaptureSourceProviding, @unchecked Sendable {
     private var stream: SCStream?
     private let videoQueue = DispatchQueue(label: "com.loomclone.screen.video", qos: .userInitiated)
     private let audioQueue = DispatchQueue(label: "com.loomclone.screen.audio", qos: .userInitiated)

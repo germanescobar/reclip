@@ -157,10 +157,13 @@ private final class RecordingHUDContentView: NSView {
         levelView.level = audioLevel
         stopAction = onStop
         pauseAction = onPause
+        let pauseLabel = isPaused ? "Resume recording" : "Pause recording"
         pauseButton.image = NSImage(
             systemSymbolName: isPaused ? "play.fill" : "pause.fill",
-            accessibilityDescription: isPaused ? "Resume recording" : "Pause recording"
+            accessibilityDescription: pauseLabel
         )
+        pauseButton.toolTip = pauseLabel
+        pauseButton.setAccessibilityLabel(pauseLabel)
         needsLayout = true
     }
 
@@ -220,6 +223,8 @@ private final class RecordingHUDContentView: NSView {
         stopButton.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.94).cgColor
         stopButton.layer?.cornerRadius = 17
         stopButton.imageScaling = .scaleProportionallyDown
+        stopButton.toolTip = "Stop recording"
+        stopButton.setAccessibilityLabel("Stop recording")
         addSubview(stopButton)
     }
 

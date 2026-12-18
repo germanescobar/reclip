@@ -188,6 +188,7 @@ class RecordingManager: @unchecked Sendable {
 
     let screenCapturer = ScreenCapturer()
     let cameraCapturer = CameraCapturer()
+    @ObservationIgnored private let sourceProvider: CaptureSourceProviding
     private let compositor = VideoCompositor()
     private let uploader = S3Uploader()
     private let apiClient = RecordingAPIClient()
@@ -245,7 +246,9 @@ class RecordingManager: @unchecked Sendable {
     private let writerQueue = DispatchQueue(label: "com.loomclone.writer", qos: .userInitiated)
     private let monitoringQueue = DispatchQueue(label: "com.loomclone.monitoring", qos: .utility)
 
-    init() {
+    /* `sourceProvider` defaults to the real screen capturer; tests pass a stand-in. */
+    init(sourceProvider: CaptureSourceProviding? = nil) {
+        self.sourceProvider = sourceProvider ?? screenCapturer
         configureCaptureCallbacks()
         observeCaptureDeviceChanges()
 
@@ -267,6 +270,20 @@ class RecordingManager: @unchecked Sendable {
 
     var isPaused: Bool {
         state == .paused
+    }
+
+    /* True from the moment a recording starts being set up until it is finalized. */
+    var isCaptureSessionActive: Bool {
+        switch state {
+        case .preparing, .recording, .paused, .stopping:
+            return true
+        case .idle, .saved, .uploading, .uploaded, .error:
+            return false
+        }
+    }
+
+    var isPointerOverCameraPreview: Bool {
+        floatingCameraWindowController.containsPointer
     }
 
     var permissionsReady: Bool {
@@ -301,19 +318,6 @@ class RecordingManager: @unchecked Sendable {
         selectedMicrophone?.localizedName ?? "the selected microphone"
     }
 
-    var selectedTargetSummary: String {
-        switch captureMode {
-        case .display:
-            guard let display = selectedDisplay else { return "No display selected" }
-            return "Display \(display.displayID) (\(display.width)x\(display.height))"
-        case .window:
-            guard let window = selectedWindow else { return "No window selected" }
-            return windowDisplayName(window)
-        case .area:
-            return selectedAreaSummary
-        }
-    }
-
     var hasSelectedArea: Bool {
         selectedAreaRect.width >= CaptureRegionGeometry.minimumSize &&
         selectedAreaRect.height >= CaptureRegionGeometry.minimumSize
@@ -323,7 +327,7 @@ class RecordingManager: @unchecked Sendable {
         guard hasSelectedArea else {
             return "No area selected"
         }
-        return "\(Int(selectedAreaRect.width))x\(Int(selectedAreaRect.height)) area on \(selectedDisplay.map { "display \($0.displayID)" } ?? "the selected display")"
+        return "\(Int(selectedAreaRect.width)) × \(Int(selectedAreaRect.height))"
     }
 
     func currentRecordingTarget() -> RecordingCaptureTarget? {
@@ -399,12 +403,12 @@ class RecordingManager: @unchecked Sendable {
 
     func prepare() async {
         await refreshPermissionStatusAsync()
+        guard !shouldDiscardRefreshResult else { return }
         loadDevices()
 
         if permissionsReady {
             await loadDisplays()
             await loadWindows()
-            syncSelections()
         } else {
             availableDisplays = []
             availableWindows = []
@@ -427,6 +431,7 @@ class RecordingManager: @unchecked Sendable {
         microphonePermissionGranted = cameraCapturer.hasMicrophonePermission()
 
         let probeResult = await screenCapturer.probeScreenRecordingPermission()
+        guard !shouldDiscardRefreshResult else { return }
         screenPermissionGranted = probeResult
 
         if probeResult {
@@ -476,10 +481,13 @@ class RecordingManager: @unchecked Sendable {
         }
 
         do {
-            availableDisplays = try await screenCapturer.getAvailableDisplays()
+            let displays = try await sourceProvider.getAvailableDisplays()
+            guard !shouldDiscardRefreshResult else { return }
+            availableDisplays = displays
             syncSelections()
             onDisplaysLoaded?()
         } catch {
+            guard !shouldDiscardRefreshResult else { return }
             state = .error("Failed to load displays: \(error.localizedDescription)")
         }
     }
@@ -491,11 +499,22 @@ class RecordingManager: @unchecked Sendable {
         }
 
         do {
-            availableWindows = try await screenCapturer.getAvailableWindows()
+            let windows = try await sourceProvider.getAvailableWindows()
+            guard !shouldDiscardRefreshResult else { return }
+            availableWindows = windows
             syncSelections()
         } catch {
+            guard !shouldDiscardRefreshResult else { return }
             state = .error("Failed to load windows: \(error.localizedDescription)")
         }
+    }
+
+    /* A source or permission query can finish after the popover closed or a
+       recording began. Publishing its result then would overwrite live state
+       (a late failure would replace `.recording` with `.error` and strand the
+       writer), so stale results are dropped. */
+    private var shouldDiscardRefreshResult: Bool {
+        Task.isCancelled || isCaptureSessionActive
     }
 
     func loadDevices() {

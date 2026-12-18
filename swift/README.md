@@ -30,7 +30,7 @@ open LoomClone.xcodeproj
 
 ### 3. Configure AWS (optional)
 
-Click "Settings" in the app and configure:
+Open the menu bar popover, click the "More" (⋯) menu, choose "Settings…" and configure:
 - Access Key ID
 - Secret Access Key  
 - Region
@@ -54,6 +54,14 @@ xcodebuild -project LoomClone.xcodeproj -scheme LoomClone -configuration Debug b
 
 If you change the Swift file layout, run `./scripts/regenerate_xcodeproj.sh` before building in Xcode.
 
+## Testing
+
+Unit tests live in `Tests/LoomCloneTests` and run through Swift Package Manager:
+
+```bash
+swift test
+```
+
 ## Releases
 
 For release setup and the project's non-notarized distribution policy, see `docs/FIRST_RELEASE_CHECKLIST.md`.
@@ -67,10 +75,10 @@ Once prerequisites are complete, run:
 ## Usage
 
 1. Grant camera/microphone permissions when prompted
-2. Select a display to record
-3. Click the red record button
+2. Click the Reclip menu bar icon and pick what to record (display, window, or area)
+3. Click "Start Recording"
 4. Drag the floating camera bubble to reposition
-5. Click again to stop recording
+5. Click "Stop" in the floating controls or the menu bar popover
 6. Choose upload to S3, open file, or open folder
 
 ## Architecture

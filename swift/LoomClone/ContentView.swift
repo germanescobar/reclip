@@ -1,33 +1,38 @@
+import AppKit
 import SwiftUI
-import ScreenCaptureKit
-import AVFoundation
 
+/* Root of the menu bar popover. Sized to its content; the popover follows. */
 struct ContentView: View {
     @Bindable var manager: RecordingManager
     var authManager: AuthManager
     var onUploadExternalVideo: ((URL) -> Void)?
-    @State private var selectedDisplay: SCDisplay?
-    @State private var captureMode: RecordingCaptureMode = .display
-    @State private var selectedWindowID: CGWindowID?
+    /* Clears the error and reloads capture sources. Owned by the app delegate
+       so the reload goes through the same tracked refresh as opening the popover. */
+    var onRetryAfterError: (() -> Void)?
     @State private var showingSettings = false
 
     var body: some View {
         Group {
             if authManager.isSignedIn {
-                signedInView
+                recorderView
             } else {
                 signedOutView
             }
         }
-        .frame(minWidth: 350)
+        .frame(width: PopoverMetrics.width)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var signedOutView: some View {
-        VStack(spacing: 20) {
-            Spacer()
+        VStack(spacing: 6) {
+            Image(systemName: "record.circle.fill")
+                .font(.system(size: 36))
+                .foregroundStyle(.red)
+                .accessibilityHidden(true)
+                .padding(.bottom, 4)
 
             Text("Reclip")
-                .font(.title.bold())
+                .font(.title2.bold())
 
             Text("Sign in to start recording")
                 .font(.subheadline)
@@ -36,73 +41,183 @@ struct ContentView: View {
             Button("Sign In with Browser") {
                 authManager.signIn()
             }
-            .buttonStyle(.borderedProminent)
-            .padding(.horizontal, 40)
-
-            Spacer()
+            .buttonStyle(PopoverButtonStyle(kind: .prominent))
+            .padding(.top, 14)
 
             Button("Quit Reclip") {
                 manager.quitApplication()
             }
             .buttonStyle(.borderless)
+            .controlSize(.small)
+            .foregroundStyle(.secondary)
+            .padding(.top, 6)
         }
-        .padding(30)
+        .padding(.horizontal, PopoverMetrics.padding)
+        .padding(.vertical, 24)
     }
 
-    private var signedInView: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                Text("Reclip")
-                    .font(.title.bold())
+    private var recorderView: some View {
+        VStack(alignment: .leading, spacing: PopoverMetrics.sectionSpacing) {
+            header
+            stateContent
 
-                Text(manager.state.displayText)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-
-                recordingControlsView
-
-                Divider()
-                    .padding(.top, 4)
-
-                Button("Settings") {
-                    showingSettings = true
-                }
-                .buttonStyle(.borderless)
-
-                Button("Quit Reclip") {
-                    manager.quitApplication()
-                }
-                .buttonStyle(.borderless)
-
-                Button {
-                    uploadExistingVideo()
-                } label: {
-                    Text("Upload existing video")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.borderless)
-                .padding(.top, 4)
+            if !isCapturing {
+                startButton
             }
-            .frame(maxWidth: .infinity)
-            .padding(30)
         }
-        .task {
-            await manager.prepare()
-            syncLocalSelections()
-        }
-        .onChange(of: selectedDisplay?.displayID) { _, _ in
-            manager.selectedDisplayID = selectedDisplay?.displayID
-        }
-        .onChange(of: captureMode) { _, newValue in
-            manager.captureMode = newValue
-        }
-        .onChange(of: selectedWindowID) { _, newValue in
-            manager.selectedWindowID = newValue
-        }
+        .padding(PopoverMetrics.padding)
         .sheet(isPresented: $showingSettings) {
             AWSSettingsView(authManager: authManager)
         }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Reclip")
+                    .font(.headline)
+
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+
+                    Text(statusTitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+
+            Spacer()
+
+            moreMenu
+        }
+    }
+
+    /* Secondary actions live in one overflow menu so they do not compete with recording. */
+    private var moreMenu: some View {
+        Menu {
+            Button("Upload Existing Video…") {
+                uploadExistingVideo()
+            }
+
+            Button("Settings…") {
+                showingSettings = true
+            }
+
+            Divider()
+
+            Button("Quit Reclip") {
+                manager.quitApplication()
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.title3)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("More")
+        .accessibilityLabel("More")
+    }
+
+    @ViewBuilder
+    private var stateContent: some View {
+        switch manager.state {
+        case .idle:
+            RecorderSetupView(manager: manager)
+        case .recording, .paused:
+            ActiveRecordingView(manager: manager)
+        case .preparing, .stopping:
+            statusBlock {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(manager.state.displayText)
+                        .font(.callout)
+                    Spacer(minLength: 0)
+                }
+            }
+        case .saved:
+            statusBlock {
+                PopoverStatusNote(
+                    systemImage: "checkmark.circle.fill",
+                    tint: .green,
+                    message: "Recording saved. Finish it in the Review Recording window."
+                )
+            }
+        case .uploading:
+            statusBlock {
+                ProgressView(value: manager.uploadProgress) {
+                    Text("Uploading… \(Int(manager.uploadProgress * 100))%")
+                        .font(.callout)
+                        .monospacedDigit()
+                }
+            }
+        case .uploaded(let url):
+            statusBlock {
+                PopoverStatusNote(systemImage: "checkmark.circle.fill", tint: .green, message: url)
+            }
+        case .error(let message):
+            statusBlock {
+                VStack(alignment: .leading, spacing: 8) {
+                    PopoverStatusNote(systemImage: "exclamationmark.triangle.fill", tint: .orange, message: message)
+
+                    Button("Try Again") {
+                        onRetryAfterError?()
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+        }
+    }
+
+    private func statusBlock<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(PopoverMetrics.rowHorizontalPadding)
+            .popoverSurface()
+    }
+
+    private var startButton: some View {
+        Button {
+            Task { await startRecording() }
+        } label: {
+            Label("Start Recording", systemImage: "record.circle")
+        }
+        .buttonStyle(PopoverButtonStyle(kind: .prominent))
+        .disabled(manager.state == .preparing || manager.state == .stopping)
+    }
+
+    private var isCapturing: Bool {
+        manager.isRecording || manager.isPaused
+    }
+
+    private var statusTitle: String {
+        switch manager.state {
+        case .uploaded: return "Uploaded"
+        case .error: return "Something went wrong"
+        default: return manager.state.displayText
+        }
+    }
+
+    private var statusColor: Color {
+        switch manager.state {
+        case .idle, .saved, .uploaded: return .green
+        case .recording: return .red
+        case .paused, .error: return .orange
+        case .preparing, .stopping, .uploading: return .secondary
+        }
+    }
+
+    private func startRecording() async {
+        if manager.captureMode == .window {
+            await manager.loadWindows()
+        }
+        guard let target = manager.currentRecordingTarget() else { return }
+        await manager.startRecording(target: target)
     }
 
     private func uploadExistingVideo() {
@@ -124,246 +239,6 @@ struct ContentView: View {
             return
         }
         onUploadExternalVideo?(tempURL)
-    }
-
-    private var recordingControlsView: some View {
-        Group {
-            if manager.isRecording {
-                Text(formattedDuration)
-                    .font(.system(.title2, design: .monospaced))
-                    .foregroundStyle(.red)
-
-                Text("Drag the floating camera bubble anywhere on the selected display.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if !manager.isRecording, case .idle = manager.state {
-                Picker("Capture", selection: $captureMode) {
-                    ForEach(RecordingCaptureMode.allCases) { mode in
-                        Text(mode.label).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 250)
-
-                if manager.availableDisplays.isEmpty {
-                    Button("Load Displays") {
-                        Task {
-                            await manager.loadDisplays()
-                            syncLocalSelections()
-                        }
-                    }
-                } else {
-                    Picker("Display", selection: $selectedDisplay) {
-                        Text("Select display").tag(nil as SCDisplay?)
-                        ForEach(manager.availableDisplays, id: \.displayID) { display in
-                            Text("Display \(display.displayID) (\(display.width)x\(display.height))")
-                                .tag(display as SCDisplay?)
-                        }
-                    }
-                    .frame(width: 250)
-                }
-
-                if captureMode == .window {
-                    if manager.availableWindows.isEmpty {
-                        Button("Load Windows") {
-                            Task {
-                                await manager.loadWindows()
-                                syncLocalSelections()
-                            }
-                        }
-                    } else {
-                        Picker("Window", selection: $selectedWindowID) {
-                            Text("Select window").tag(nil as CGWindowID?)
-                            ForEach(manager.availableWindows, id: \.windowID) { window in
-                                Text(windowDisplayName(window))
-                                    .tag(window.windowID as CGWindowID?)
-                            }
-                        }
-                        .frame(width: 250)
-
-                        Button("Refresh Windows") {
-                            Task {
-                                await manager.loadWindows()
-                                syncLocalSelections()
-                            }
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                }
-
-                if captureMode == .area {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Area")
-                            .font(.headline)
-
-                        Text(manager.selectedAreaSummary)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-
-                        Button(manager.hasSelectedArea ? "Edit Area" : "Select Area") {
-                            manager.selectAreaVisually()
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                    .frame(width: 250, alignment: .leading)
-                }
-
-                Text("Target: \(manager.selectedTargetSummary)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .frame(width: 250, alignment: .leading)
-
-                if !manager.availableCameras.isEmpty {
-                    Picker("Camera", selection: $manager.selectedCameraID) {
-                        ForEach(manager.availableCameras, id: \.uniqueID) { camera in
-                            Text(camera.localizedName).tag(camera.uniqueID as String?)
-                        }
-                    }
-                    .frame(width: 250)
-                }
-
-                if !manager.availableMicrophones.isEmpty {
-                    Picker("Microphone", selection: $manager.selectedMicrophoneID) {
-                        ForEach(manager.availableMicrophones, id: \.uniqueID) { mic in
-                            Text(mic.localizedName).tag(mic.uniqueID as String?)
-                        }
-                    }
-                    .frame(width: 250)
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Microphone Check")
-                        .font(.headline)
-
-                    HStack(spacing: 10) {
-                        Capsule()
-                            .fill(Color.secondary.opacity(0.15))
-                            .overlay(alignment: .leading) {
-                                Capsule()
-                                    .fill(microphoneMeterColor)
-                                    .frame(width: max(manager.microphoneLevel * 180, 6))
-                            }
-                            .frame(width: 180, height: 10)
-
-                        Text(manager.microphoneCheckState.displayText)
-                            .font(.caption)
-                            .foregroundStyle(microphoneCheckTextColor)
-                    }
-
-                    Button(manager.microphoneCheckState == .checking ? "Checking..." : "Test Microphone") {
-                        Task {
-                            await manager.runMicrophoneCheckManually()
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(manager.microphoneCheckState == .checking || manager.state == .preparing)
-                }
-                .frame(width: 250, alignment: .leading)
-
-            }
-
-            HStack(spacing: 16) {
-                Button(action: { Task { await toggleRecording() } }) {
-                    ZStack {
-                        Circle()
-                            .fill((manager.isRecording || manager.isPaused) ? Color.red.opacity(0.2) : Color.gray.opacity(0.1))
-                            .frame(width: 72, height: 72)
-
-                        if manager.isRecording || manager.isPaused {
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(.red)
-                                .frame(width: 24, height: 24)
-                        } else {
-                            Circle()
-                                .fill(.red)
-                                .frame(width: 52, height: 52)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(manager.state == .preparing || manager.state == .stopping)
-
-                if manager.isRecording || manager.isPaused {
-                    Button(action: { togglePause() }) {
-                        ZStack {
-                            Circle()
-                                .fill(Color.gray.opacity(0.1))
-                                .frame(width: 52, height: 52)
-
-                            Image(systemName: manager.isPaused ? "play.fill" : "pause.fill")
-                                .font(.title2)
-                                .foregroundStyle(.primary)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            if case .error = manager.state {
-                Button("Try Again") {
-                    manager.reset()
-                }
-                .buttonStyle(.bordered)
-            }
-        }
-    }
-
-    private var formattedDuration: String {
-        let mins = Int(manager.recordingDuration) / 60
-        let secs = Int(manager.recordingDuration) % 60
-        return String(format: "%02d:%02d", mins, secs)
-    }
-
-    private func syncLocalSelections() {
-        selectedDisplay = manager.selectedDisplay
-        captureMode = manager.captureMode
-        selectedWindowID = manager.selectedWindowID
-    }
-
-    private var microphoneMeterColor: Color {
-        switch manager.microphoneCheckState {
-        case .ready:
-            return .green
-        case .failed:
-            return .orange
-        default:
-            return .blue
-        }
-    }
-
-    private var microphoneCheckTextColor: Color {
-        switch manager.microphoneCheckState {
-        case .ready:
-            return .green
-        case .failed:
-            return .orange
-        default:
-            return .secondary
-        }
-    }
-
-    private func toggleRecording() async {
-        if manager.isRecording || manager.isPaused {
-            await manager.stopRecording()
-        } else {
-            if captureMode == .window {
-                await manager.loadWindows()
-                syncLocalSelections()
-            }
-            guard let target = manager.currentRecordingTarget() else { return }
-            await manager.startRecording(target: target)
-        }
-    }
-
-    private func togglePause() {
-        if manager.isPaused {
-            manager.resumeRecording()
-        } else {
-            manager.pauseRecording()
-        }
     }
 }
 
@@ -440,6 +315,8 @@ private struct AWSSettingsView: View {
             }
         }
         .padding(24)
-        .frame(width: 420)
+        // The grouped form scrolls and has no intrinsic height, so without an
+        // explicit one the sheet collapses to roughly the popover's height.
+        .frame(width: 480, height: 620)
     }
 }
