@@ -15,23 +15,9 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: 'Reclip - Share Your Recordings',
   description: 'Store, manage, and share your S3 recordings with customizable playback controls',
-  generator: 'v0.app',
   icons: {
-    icon: [
-      {
-        url: '/icon-light-32x32.png',
-        media: '(prefers-color-scheme: light)',
-      },
-      {
-        url: '/icon-dark-32x32.png',
-        media: '(prefers-color-scheme: dark)',
-      },
-      {
-        url: '/icon.svg',
-        type: 'image/svg+xml',
-      },
-    ],
-    apple: '/apple-icon.png',
+    icon: { url: '/reclip-32.png', sizes: '32x32', type: 'image/png' },
+    apple: { url: '/reclip-apple-180.png', sizes: '180x180', type: 'image/png' },
   },
 }
 
