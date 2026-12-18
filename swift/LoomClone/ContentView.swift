@@ -274,6 +274,8 @@ private struct AWSSettingsView: View {
                 }
 
                 Section("AWS") {
+                    AskYourAgentButton()
+
                     TextField("Access Key ID", text: $formData.accessKeyId)
                         .textFieldStyle(.roundedBorder)
 

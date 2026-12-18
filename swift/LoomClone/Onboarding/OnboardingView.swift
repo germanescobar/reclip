@@ -202,6 +202,8 @@ struct OnboardingView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
 
+                AskYourAgentButton()
+
                 Form {
                     Section("Credentials") {
                         TextField("Access Key ID", text: $formData.accessKeyId)
